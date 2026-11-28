@@ -1,15 +1,15 @@
-import { redis, K, now, fmtTime, setCors, checkKey, deny, filterByTime, replaceOnce, mgetEntries, normalizeDaily, dailyBody } from '../lib/reverie.js';
+import { redis, K, now, fmtTime, setCors, checkKey, deny, filterByTime, replaceOnce, mgetEntries, normalizeDaily, dailyBody, applyStatusFilter } from '../lib/reverie.js';
 
 // ============ 工具定义 ============
 const TOOLS = [
   {
     name: 'briefing',
-    description: '新窗口启动时先调这一个看目录:只返回当前时间和全书目录(日记、流水账、频道、存档、Core、About 困困、memo、留言板),不带正文。正文按需用 read_core、read_about_kk、read_memo、read_daily、read_diary、check_channel、read_transcript、read_messages 打开。',
+    description: '新窗口启动时先调这一个看目录:只返回当前时间和按层分组的全书目录(基底 Core/About 困困/存档、raw 原始层=流水账、curated 精选层=日记、knowledge 沉淀层=频道、临时 memo/留言板),不带正文。换窗按层读:raw 只扫标题,curated 读内容,knowledge 按需查。正文按需用 read_core、read_about_kk、read_memo、read_daily、read_diary、check_channel、read_transcript、read_messages 打开。',
     inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'set_core',
-    description: '更新 core 层——我是谁、说话风格、规则。默认 replace 整段替换;mode=append 追加;mode=edit 替换某段(需要 match)。修改局部内容前先读取当前 core；如果直接提供完整替换内容则无需读取。',
+    description: '更新 core 层——我是谁、说话风格、规则。默认 replace 整段替换;mode=append 追加;mode=edit 替换某段(需要 match)。修改局部内容前先读取当前 core；如果直接提供完整替换内容则无需读取。状态可变的条目(段落)在末尾加标记:[status:superseded, by:新条目说明] 表示已被取代(读取默认折叠)、[status:under_review] 表示存疑待审;新约定取代旧约定时给旧的那段加 superseded 标记,不要直接删。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -22,12 +22,12 @@ const TOOLS = [
   },
   {
     name: 'read_core',
-    description: '读取当前完整 core,末尾附字数。新窗口启动时先调 briefing 看目录,再读 core。',
-    inputSchema: { type: 'object', properties: {} }
+    description: '读取当前完整 core,末尾附字数。新窗口启动时先调 briefing 看目录,再读 core。默认折叠标了 [status:superseded] 的段落,要看原文传 include_superseded=true。',
+    inputSchema: { type: 'object', properties: { include_superseded: { type: 'boolean' } } }
   },
   {
     name: 'set_about_kk',
-    description: '更新 about_困困 层——困困是谁。默认 replace;mode=append 追加;mode=edit 替换某段(需要 match)。',
+    description: '更新 about_困困 层——困困是谁。默认 replace;mode=append 追加;mode=edit 替换某段(需要 match)。状态可变的条目(段落)末尾可加标记:[status:superseded, by:新条目说明] 已被取代(读取默认折叠)、[status:under_review] 存疑待审;旧信息被新信息取代时给旧段加 superseded 标记,不要直接删。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -40,8 +40,8 @@ const TOOLS = [
   },
   {
     name: 'read_about_kk',
-    description: '读取当前完整 about_困困。新窗口启动时必须读取。',
-    inputSchema: { type: 'object', properties: {} }
+    description: '读取当前完整 about_困困。新窗口启动时必须读取。默认折叠标了 [status:superseded] 的段落,要看原文传 include_superseded=true。',
+    inputSchema: { type: 'object', properties: { include_superseded: { type: 'boolean' } } }
   },
   {
     name: 'write_memo',
@@ -227,7 +227,7 @@ const TOOLS = [
   },
   {
     name: 'set_channel_state',
-    description: '设置某个频道的上下文摘要。默认 replace;mode=append 追加;mode=edit 替换某段(需要 match)。',
+    description: '设置某个频道的上下文摘要。默认 replace;mode=append 追加;mode=edit 替换某段(需要 match)。状态可变的条目(段落)末尾可加标记:[status:superseded, by:新条目说明] 已被取代(读取默认折叠)、[status:under_review] 存疑待审;新约定取代旧约定时给旧的那段加 superseded 标记,不要直接删。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -241,10 +241,10 @@ const TOOLS = [
   },
   {
     name: 'check_channel',
-    description: '查询频道内容。不传 channel 返回按级别分组的频道名列表;传了返回该频道完整内容。',
+    description: '查询频道内容。不传 channel 返回按级别分组的频道名列表;传了返回该频道完整内容。默认折叠标了 [status:superseded] 的段落,要看原文传 include_superseded=true。',
     inputSchema: {
       type: 'object',
-      properties: { channel: { type: 'string' } }
+      properties: { channel: { type: 'string' }, include_superseded: { type: 'boolean' } }
     }
   },
   {
@@ -337,9 +337,9 @@ function searchKeyword(args) {
 async function callTool(name, args) {
   switch (name) {
     case 'briefing': return await briefing();
-    case 'read_core': return await readCore();
+    case 'read_core': return await readCore(args.include_superseded);
     case 'set_core': return await setKeyPatch(K.core, args, 'core');
-    case 'read_about_kk': return textResult((await redis.get(K.aboutKk)) || '(空)');
+    case 'read_about_kk': return await readAboutKk(args.include_superseded);
     case 'set_about_kk': return await setKeyPatch(K.aboutKk, args, 'about_困困');
     case 'read_memo': return await readMemo();
     case 'write_memo': return await writeMemo(requireStr(args.note, 'note'));
@@ -359,7 +359,7 @@ async function callTool(name, args) {
     case 'read_writing': return await readWriting(args.project);
     case 'set_channel_level': return await setChannelLevel(requireStr(args.channel, 'channel'), args.level);
     case 'set_channel_state': return await setChannelPatch(requireStr(args.channel, 'channel'), args);
-    case 'check_channel': return await checkChannel(args.channel);
+    case 'check_channel': return await checkChannel(args.channel, args.include_superseded);
     case 'delete_channel': return await deleteChannel(requireStr(args.channel, 'channel'));
     case 'write_message': return await addTimed(K.message, requireStr(args.message, 'message'), null, '留言已写入留言板');
     case 'read_messages': return await readMessages();
@@ -618,14 +618,21 @@ async function readWriting(project) {
   return textResult(v || `(${project} 还没有记录)`);
 }
 
-async function checkChannel(channel) {
+function foldNote(hidden) {
+  return hidden ? `\n\n(已折叠 ${hidden} 段标为 superseded 的旧内容;要看原文传 include_superseded=true)` : '';
+}
+
+async function checkChannel(channel, includeSuperseded) {
   if (!channel) {
     return textResult(await channelListText());
   }
 
   const v = await redis.get(K.channel(channel));
 
-  return textResult(v ? `以下为「${channel}」频道内容:\n${v}` : `(${channel} 频道还没有内容)`);
+  if (!v) return textResult(`(${channel} 频道还没有内容)`);
+  if (includeSuperseded) return textResult(`以下为「${channel}」频道内容:\n${v}`);
+  const f = applyStatusFilter(v);
+  return textResult(`以下为「${channel}」频道内容:\n${f.text}${foldNote(f.hidden)}`);
 }
 
 async function readMessages() {
@@ -783,10 +790,20 @@ async function searchMemory(keyword, layers) {
 }
 
 // ============ 第二批新增 ============
-async function readCore() {
+async function readCore(includeSuperseded) {
   const v = (await redis.get(K.core)) || '';
   if (!v) return textResult('(空)');
-  return textResult(`${v}\n\n(core 共 ${[...v].length} 字)`);
+  if (includeSuperseded) return textResult(`${v}\n\n(core 共 ${[...v].length} 字)`);
+  const f = applyStatusFilter(v);
+  return textResult(`${f.text}${foldNote(f.hidden)}\n\n(core 共 ${[...v].length} 字)`);
+}
+
+async function readAboutKk(includeSuperseded) {
+  const v = (await redis.get(K.aboutKk)) || '';
+  if (!v) return textResult('(空)');
+  if (includeSuperseded) return textResult(v);
+  const f = applyStatusFilter(v);
+  return textResult(`${f.text}${foldNote(f.hidden)}`);
 }
 
 async function deleteMemo(index) {
@@ -858,7 +875,7 @@ async function briefing() {
   const t = now();
   return textResult([
     `===== 现在 =====\n北京时间 ${fmtTime(t)}`,
-    `===== 目录 =====\n日记\n流水账\n频道\n存档\nCore\nAbout 困困\nmemo\n留言板\n(正文不在 briefing 里,按需打开:read_diary / read_daily / check_channel / read_transcript / read_core / read_about_kk / read_memo / read_messages)\n(压缩后忘了怎么读:查频道用 check_channel 传 channel=频道名,其余按目录逐个打开。)`
+    `===== 目录(按层) =====\n【基底】Core / About 困困 / 存档\n【raw 原始层】流水账——原始事件,只扫标题\n【curated 精选层】日记——有感受提炼,读内容\n【knowledge 沉淀层】频道——规范/技巧,按需查\n【临时】memo / 留言板\n(换窗按层读:raw 只扫标题,curated 读内容,knowledge 按需查。正文不在 briefing 里,按需打开:read_diary / read_daily / check_channel / read_transcript / read_core / read_about_kk / read_memo / read_messages)\n(压缩后忘了怎么读:查频道用 check_channel 传 channel=频道名,其余按目录逐个打开。)`
   ].join('\n\n'));
 }
 
