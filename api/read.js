@@ -1,4 +1,4 @@
-import { redis, K, fmtTime, setCors as baseCors, checkKey, deny, mgetEntries, filterByTime } from '../lib/reverie.js';
+import { redis, K, fmtTime, setCors as baseCors, checkKey, deny, mgetEntries, filterByTime, applyStatusFilter } from '../lib/reverie.js';
 
 const setCors = (res) => baseCors(res, 'GET, OPTIONS');
 
@@ -25,6 +25,8 @@ export default async function handler(req, res) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
   const { type, limit, since, until, channel, id } = req.query;
+  const showSuperseded = req.query.include_superseded === '1' || req.query.include_superseded === 'true';
+  const fold = (s) => (showSuperseded || !s ? s : applyStatusFilter(s).text);
 
   try {
     if (type === 'diary') {
@@ -55,7 +57,7 @@ export default async function handler(req, res) {
         return res.status(200).json({ channels: names });
       }
       const v = await redis.get(`reverie:channel:${encodeURIComponent(channel)}`);
-      return res.status(200).json({ name: channel, content: v || '' });
+      return res.status(200).json({ name: channel, content: fold(v || '') });
     }
 
     if (type === 'core') {
@@ -63,7 +65,7 @@ export default async function handler(req, res) {
         redis.get(K.core),
         redis.get(K.aboutKk),
       ]);
-      return res.status(200).json({ core: core || '', aboutKk: aboutKk || '' });
+      return res.status(200).json({ core: fold(core || ''), aboutKk: fold(aboutKk || '') });
     }
 
     if (type === 'transcript') {
